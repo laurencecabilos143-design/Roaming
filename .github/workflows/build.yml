@@ -1,0 +1,494 @@
+name: Build mod
+
+# Single-file build: this workflow writes the whole mod project, then builds it.
+# Paste it as .github/workflows/build.yml in an empty repository.
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 9.2.0
+      - name: Write project files
+        run: |
+          cat > settings.gradle <<'RDEOF'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+
+          rootProject.name = 'roamingdead'
+          RDEOF
+          cat > gradle.properties <<'RDEOF'
+          org.gradle.jvmargs=-Xmx2G
+          org.gradle.parallel=true
+
+          # Fabric (checked Dec 2026: Loom 1.14, Loader 0.18.1, Fabric API 0.141.3 for 1.21.11)
+          minecraft_version=1.21.11
+          loader_version=0.18.1
+          loom_version=1.14-SNAPSHOT
+          fabric_version=0.141.3+1.21.11
+
+          # Mod
+          mod_version=1.0.0
+          maven_group=com.roamingdead
+          archives_base_name=roamingdead
+          RDEOF
+          cat > build.gradle <<'RDEOF'
+          plugins {
+              id 'fabric-loom' version "${loom_version}"
+          }
+
+          version = project.mod_version
+          group = project.maven_group
+
+          base {
+              archivesName = project.archives_base_name
+          }
+
+          repositories {
+              mavenCentral()
+          }
+
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              // 1.21.11 is the last obfuscated version; Yarn is discontinued, so use Mojang's names.
+              mappings loom.officialMojangMappings()
+
+              modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+          }
+
+          processResources {
+              inputs.property "version", project.version
+
+              filesMatching("fabric.mod.json") {
+                  expand "version": inputs.properties.version
+              }
+          }
+
+          tasks.withType(JavaCompile).configureEach {
+              it.options.release = 21
+          }
+
+          java {
+              sourceCompatibility = JavaVersion.VERSION_21
+              targetCompatibility = JavaVersion.VERSION_21
+          }
+          RDEOF
+          mkdir -p src/main/resources
+          cat > src/main/resources/fabric.mod.json <<'RDEOF'
+          {
+            "schemaVersion": 1,
+            "id": "roamingdead",
+            "version": "${version}",
+            "name": "Roaming Dead",
+            "description": "Sound-driven zombie hordes, wandering infected, base sieges and survival stealth. Everything runs on the server side.",
+            "authors": ["You"],
+            "license": "MIT",
+            "environment": "*",
+            "entrypoints": {
+              "main": ["com.roamingdead.RoamingDead"]
+            },
+            "depends": {
+              "fabricloader": ">=0.18.0",
+              "minecraft": "~1.21.11",
+              "java": ">=21",
+              "fabric-api": "*"
+            }
+          }
+          RDEOF
+          mkdir -p src/main/java/com/roamingdead
+          cat > src/main/java/com/roamingdead/Config.java <<'RDEOF'
+          package com.roamingdead;
+
+          import com.google.gson.Gson;
+          import com.google.gson.GsonBuilder;
+          import net.fabricmc.loader.api.FabricLoader;
+
+          import java.io.IOException;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+
+          /** Settings, stored in config/roamingdead.json. Missing fields fall back to these defaults. */
+          public final class Config {
+              // Zombies
+              public boolean zombiesImmuneToSun = true;
+              public boolean wanderingEnabled = true;
+
+              // Noise
+              public boolean noiseEnabled = true;
+              public double sprintNoiseRadius = 16;
+              public double blockBreakNoiseRadius = 20;
+              public double projectileNoiseRadius = 28;
+              public double explosionNoiseRadius = 56;
+              public int noiseMemoryTicks = 400;
+
+              // Light
+              public boolean lightAttractionEnabled = true;
+              public double lightAttractionRadius = 40;
+              public int lightAttractionMinLevel = 9;
+
+              // Hordes
+              public boolean hordesEnabled = true;
+              public boolean hordesOnlyAtNight = true;
+              public boolean hordeWarning = true;
+              public int hordeMinIntervalTicks = 6000;
+              public int hordeMaxIntervalTicks = 18000;
+              public int hordeBaseSize = 6;
+              public double hordeGrowthPerDay = 1.0;
+              public int hordeMaxSize = 40;
+              public int hordeMinSpawnDistance = 36;
+              public int hordeMaxSpawnDistance = 56;
+              public double passingHordeChance = 0.35;
+              public int maxZombiesNearPlayer = 70;
+
+              // Siege (zombies chewing through soft blocks when stuck)
+              public boolean siegeEnabled = true;
+              public float siegeMaxHardness = 3.0f;
+              public int siegeTicksPerHardness = 25;
+
+              // Stealth
+              public boolean stealthEnabled = true;
+
+              private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+              private static Config instance = new Config();
+
+              public static Config get() {
+                  return instance;
+              }
+
+              public static void load() {
+                  Path path = FabricLoader.getInstance().getConfigDir().resolve("roamingdead.json");
+                  Config loaded = new Config();
+                  if (Files.exists(path)) {
+                      try {
+                          Config read = GSON.fromJson(Files.readString(path), Config.class);
+                          if (read != null) {
+                              loaded = read;
+                          }
+                      } catch (Exception e) {
+                          RoamingDead.LOGGER.warn("Could not read roamingdead.json, using defaults", e);
+                      }
+                  }
+                  instance = loaded;
+                  // Always write back so new options appear in the file.
+                  try {
+                      Files.createDirectories(path.getParent());
+                      Files.writeString(path, GSON.toJson(loaded));
+                  } catch (IOException e) {
+                      RoamingDead.LOGGER.warn("Could not write roamingdead.json", e);
+                  }
+              }
+          }
+          RDEOF
+          mkdir -p src/main/java/com/roamingdead
+          cat > src/main/java/com/roamingdead/Director.java <<'RDEOF'
+          package com.roamingdead;
+
+          import net.minecraft.core.BlockPos;
+          import net.minecraft.server.MinecraftServer;
+          import net.minecraft.server.level.ServerLevel;
+          import net.minecraft.server.level.ServerPlayer;
+          import net.minecraft.world.entity.Entity;
+          import net.minecraft.world.entity.EntityType;
+          import net.minecraft.world.entity.LivingEntity;
+          import net.minecraft.world.entity.Mob;
+          import net.minecraft.world.entity.ai.navigation.PathNavigation;
+          import net.minecraft.world.level.LightLayer;
+          import net.minecraft.world.level.Level;
+          import net.minecraft.world.phys.Vec3;
+
+          import java.util.ArrayList;
+          import java.util.HashMap;
+          import java.util.HashSet;
+          import java.util.IdentityHashMap;
+          import java.util.Iterator;
+          import java.util.List;
+          import java.util.Map;
+          import java.util.Random;
+          import java.util.Set;
+          import java.util.UUID;
+
+          /** Central brain: tracks zombies and runs every system from the server tick. */
+          final class Director {
+              static final Random RNG = new Random();
+
+              /** Server tick counter (set every tick). */
+              static int now;
+
+              static final Map<Mob, ZState> states = new IdentityHashMap<>();
+              static final List<Horde> hordes = new ArrayList<>();
+              static final Map<UUID, Integer> nextHorde = new HashMap<>();
+              static final Map<UUID, Vec3> lastPos = new HashMap<>();
+              static final Map<UUID, Double> speed = new HashMap<>();
+
+              private Director() {
+              }
+
+              static void reset() {
+                  states.clear();
+                  hordes.clear();
+                  nextHorde.clear();
+                  lastPos.clear();
+                  speed.clear();
+                  Siege.PROGRESS.clear();
+              }
+
+              // ---------------------------------------------------------------- entity tracking
+
+              static boolean isZombie(EntityType<?> t) {
+                  return t == EntityType.ZOMBIE || t == EntityType.HUSK || t == EntityType.ZOMBIE_VILLAGER;
+              }
+
+              static void onEntityLoad(Entity e) {
+                  if (!(e.level() instanceof ServerLevel level)) {
+                      return;
+                  }
+                  EntityType<?> t = e.getType();
+                  if (e instanceof Mob mob && isZombie(t)) {
+                      states.putIfAbsent(mob, new ZState());
+                      return;
+                  }
+                  Config cfg = Config.get();
+                  if (t == EntityType.TNT) {
+                      Noise.emit(level, e.position(), cfg.explosionNoiseRadius);
+                  } else if (t == EntityType.ARROW || t == EntityType.SPECTRAL_ARROW || t == EntityType.TRIDENT) {
+                      Noise.emit(level, e.position(), cfg.projectileNoiseRadius);
+                  }
+              }
+
+              static void onEntityUnload(Entity e) {
+                  if (e instanceof Mob mob) {
+                      states.remove(mob);
+                  }
+              }
+
+              // ---------------------------------------------------------------- tick
+
+              static void onTick(MinecraftServer server) {
+                  now = server.getTickCount();
+                  Config cfg = Config.get();
+                  List<ServerPlayer> players = server.getPlayerList().getPlayers();
+
+                  for (ServerPlayer p : players) {
+                      trackMotion(p);
+                  }
+
+                  // Per-zombie work. Sun immunity every tick, everything else staggered to once per 10 ticks.
+                  for (Mob mob : new ArrayList<>(states.keySet())) {
+                      ZState st = states.get(mob);
+                      if (st == null) {
+                          continue;
+                      }
+                      if (mob.isRemoved() || !mob.isAlive()) {
+                          states.remove(mob);
+                          continue;
+                      }
+                      if (!(mob.level() instanceof ServerLevel level)) {
+                          continue;
+                      }
+                      if (cfg.zombiesImmuneToSun && mob.isOnFire() && !mob.isInLava()
+                              && level.canSeeSky(mob.blockPosition())) {
+                          mob.setRemainingFireTicks(0);
+                      }
+                      if ((mob.getId() + now) % 10 == 0) {
+                          think(mob, st, level, cfg);
+                      }
+                  }
+
+                  if (now % 20 == 0) {
+                      updateHordes(server);
+                      if (cfg.noiseEnabled) {
+                          for (ServerPlayer p : players) {
+                              if (p.isSprinting() && !p.isSpectator() && p.level() instanceof ServerLevel level) {
+                                  Noise.emit(level, p.position(), cfg.sprintNoiseRadius);
+                              }
+                          }
+                      }
+                  }
+
+                  if (now % 40 == 0 && cfg.lightAttractionEnabled) {
+                      for (ServerPlayer p : players) {
+                          lightAttraction(p, cfg);
+                      }
+                  }
+
+                  if (now % 100 == 0 && cfg.hordesEnabled) {
+                      for (ServerPlayer p : players) {
+                          maybeStartHorde(p, cfg);
+                      }
+                  }
+
+                  if (now % 1200 == 0) {
+                      cleanup(players);
+                  }
+              }
+
+              private static void trackMotion(ServerPlayer p) {
+                  UUID id = p.getUUID();
+                  Vec3 cur = p.position();
+                  Vec3 prev = lastPos.put(id, cur);
+                  double inst = prev == null ? 0.0 : cur.distanceTo(prev);
+                  double old = speed.getOrDefault(id, 0.0);
+                  speed.put(id, old * 0.85 + inst * 0.15);
+              }
+
+              private static void cleanup(List<ServerPlayer> players) {
+                  Set<UUID> online = new HashSet<>();
+                  for (ServerPlayer p : players) {
+                      online.add(p.getUUID());
+                  }
+                  lastPos.keySet().retainAll(online);
+                  speed.keySet().retainAll(online);
+                  nextHorde.keySet().retainAll(online);
+                  Siege.cleanup(now);
+              }
+
+              // ---------------------------------------------------------------- zombie brain
+
+              private static void think(Mob mob, ZState st, ServerLevel level, Config cfg) {
+                  LivingEntity target = mob.getTarget();
+
+                  // 1. Stealth: players that sneak (especially in the dark) are only noticed from close up.
+                  if (cfg.stealthEnabled && target instanceof ServerPlayer sp) {
+                      double range = Stealth.detectionRange(sp, level);
+                      if (mob.distanceTo(sp) > range) {
+                          mob.setTarget(null);
+                          mob.getNavigation().stop();
+                          target = null;
+                      }
+                  }
+
+                  // 2. Chasing something: look for blocks to chew through if we are stuck.
+                  if (target != null) {
+                      st.investigate = null;
+                      if (cfg.siegeEnabled) {
+                          Siege.think(mob, st, level, target, cfg);
+                      }
+                      return;
+                  }
+                  st.stuck = 0;
+
+                  // 3. Attack hordes march straight at their player.
+                  Horde h = st.horde;
+                  boolean hordeActive = h != null && h.active(now);
+                  if (hordeActive && h.attack) {
+                      moveToward(mob, h.dest, 1.0, st, 40);
+                      return;
+                  }
+
+                  // 4. Went to check out a sound or a light.
+                  if (st.investigate != null) {
+                      if (now > st.investigateUntil || mob.blockPosition().distSqr(st.investigate) < 9.0) {
+                          st.investigate = null;
+                      } else {
+                          moveToward(mob, Vec3.atBottomCenterOf(st.investigate), 1.0, st, 30);
+                          return;
+                      }
+                  }
+
+                  // 5. Passing hordes keep walking to their far point.
+                  if (hordeActive) {
+                      if (mob.position().distanceToSqr(h.dest) < 36.0) {
+                          st.horde = null;
+                      } else {
+                          moveToward(mob, h.dest, 0.9, st, 60);
+                          return;
+                      }
+                  }
+
+                  // 6. Wandering infected: drift long distances instead of milling about.
+                  if (cfg.wanderingEnabled && mob.getNavigation().isDone() && RNG.nextInt(20) == 0) {
+                      double a = RNG.nextDouble() * Math.PI * 2.0;
+                      double d = 16.0 + RNG.nextDouble() * 14.0;
+                      mob.getNavigation().moveTo(mob.getX() + Math.cos(a) * d, mob.getY(), mob.getZ() + Math.sin(a) * d, 0.8);
+                  }
+              }
+
+              /** Walk toward a point, at most ~28 blocks per path so the pathfinder can cope. */
+              static void moveToward(Mob mob, Vec3 dest, double speedModifier, ZState st, int repathTicks) {
+                  PathNavigation nav = mob.getNavigation();
+                  if (!nav.isDone() && now - st.lastPathTick < repathTicks) {
+                      return;
+                  }
+                  st.lastPathTick = now;
+                  Vec3 from = mob.position();
+                  Vec3 delta = dest.subtract(from);
+                  double len = delta.length();
+                  if (len > 28.0) {
+                      delta = delta.scale(28.0 / len);
+                  }
+                  Vec3 goal = from.add(delta);
+                  nav.moveTo(goal.x, goal.y, goal.z, speedModifier);
+              }
+
+              // ---------------------------------------------------------------- light
+
+              private static void lightAttraction(ServerPlayer p, Config cfg) {
+                  if (p.isSpectator() || !(p.level() instanceof ServerLevel level)) {
+                      return;
+                  }
+                  if (!level.dimension().equals(Level.OVERWORLD) || !isNight(level, p.blockPosition())) {
+                      return;
+                  }
+                  if (level.getBrightness(LightLayer.BLOCK, p.blockPosition()) < cfg.lightAttractionMinLevel) {
+                      return;
+                  }
+                  double r2 = cfg.lightAttractionRadius * cfg.lightAttractionRadius;
+                  BlockPos spot = p.blockPosition();
+                  for (Map.Entry<Mob, ZState> e : states.entrySet()) {
+                      Mob mob = e.getKey();
+                      ZState st = e.getValue();
+                      if (mob.level() != level || mob.getTarget() != null || st.investigate != null) {
+                          continue;
+                      }
+                      if (mob.distanceToSqr(p) > r2 || RNG.nextInt(4) != 0) {
+                          continue;
+                      }
+                      st.investigate = spot;
+                      st.investigateUntil = now + 600;
+                  }
+              }
+
+              // ---------------------------------------------------------------- hordes
+
+              private static int interval(Config cfg) {
+                  int lo = Math.max(600, cfg.hordeMinIntervalTicks);
+                  int hi = Math.max(lo + 1, cfg.hordeMaxIntervalTicks);
+                  return lo + RNG.nextInt(hi - lo);
+              }
+
+              private static void maybeStartHorde(ServerPlayer p, Config cfg) {
+                  if (p.isSpectator() || p.isCreative()) {
+                      return;
+                  }
+                  UUID id = p.getUUID();
+                  Integer next = nextHorde.get(id);
+                  if (next == null) {
+                      // First horde a little while after joining.
+                      nextHorde.put(id, now + 3000 + RNG.nextInt(6000));
+                      return;
+                  }
+                  if (now < next || !(p.level() instanceof ServerLevel level)) {
+                      return;
+                  }
+                  if (!level.dimension().equals(Level.OVERWORLD)) {
+                      return;
+                  }
+                  if (cfg.hordesOnlyAtN
